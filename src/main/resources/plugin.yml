@@ -3,7 +3,7 @@ version: '${version}'
 main: com.slyph.clovercheck.CloverCheck
 api-version: '26.2'
 author: slyph
-description: Manual player cheat-check workflow for Paper 26.2.
+description: Manual player cheat-check workflow for Paper and Cardboard 26.2 through 26.4.
 website: https://github.com/slyphmp4/CloverCheck
 
 commands:

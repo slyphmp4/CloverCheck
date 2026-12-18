@@ -1,13 +1,14 @@
 plugins {
     java
-    id("com.gradleup.shadow") version "9.6.1"
 }
 
 group = "com.slyph"
-version = "1.1.1"
+version = "1.2.0"
 
 val pluginVersion = version.toString()
-val paperApi = "io.papermc.paper:paper-api:26.2.build.121-stable"
+val paperVersion = providers.gradleProperty("paperVersion").getOrElse("26.2.build.135-stable")
+val paperApi = "io.papermc.paper:paper-api:$paperVersion"
+val mockitoVersion = "5.25.0"
 val mockitoAgent = configurations.create("mockitoAgent")
 
 repositories {
@@ -21,15 +22,13 @@ repositories {
 dependencies {
     compileOnly(paperApi)
 
-    implementation("org.xerial:sqlite-jdbc:3.53.4.0") {
-        exclude(group = "org.slf4j")
-    }
+    testRuntimeOnly("org.xerial:sqlite-jdbc:3.55.0.0")
 
     testImplementation(paperApi)
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
-    testImplementation("org.mockito:mockito-core:5.23.0")
-    mockitoAgent("org.mockito:mockito-core:5.23.0") { isTransitive = false }
+    testImplementation("org.mockito:mockito-core:$mockitoVersion")
+    mockitoAgent("org.mockito:mockito-core:$mockitoVersion") { isTransitive = false }
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
@@ -44,6 +43,7 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 tasks.processResources {
+    inputs.property("pluginVersion", pluginVersion)
     filteringCharset = "UTF-8"
     filesMatching("plugin.yml") {
         expand("version" to pluginVersion)
@@ -51,18 +51,8 @@ tasks.processResources {
 }
 
 tasks.jar {
-    archiveClassifier.set("plain")
-}
-
-tasks.shadowJar {
-    archiveClassifier.set("")
-    duplicatesStrategy = DuplicatesStrategy.INCLUDE
-    mergeServiceFiles()
-    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
-}
-
-tasks.build {
-    dependsOn(tasks.shadowJar)
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }
 
 tasks.test {

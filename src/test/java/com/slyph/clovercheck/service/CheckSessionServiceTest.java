@@ -85,6 +85,9 @@ class CheckSessionServiceTest {
     @Test
     void restoredStartingSessionUpdatesNameEvenWhenAlreadyOnline() {
         var service = service();
+        var world = mock(org.bukkit.World.class);
+        when(world.getName()).thenReturn("world");
+        when(player.getWorld()).thenReturn(world);
         when(player.isOnline()).thenReturn(true);
         try (var bukkit = mockStatic(Bukkit.class)) {
             bukkit.when(() -> Bukkit.getPlayer(session.playerId())).thenReturn(player);

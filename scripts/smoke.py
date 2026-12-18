@@ -3,6 +3,8 @@ import asyncio
 import re
 import sqlite3
 import sys
+import time
+import uuid
 from contextlib import closing
 from pathlib import Path
 
@@ -57,11 +59,15 @@ async def boot(root, version, jar, restart=False):
         await expect(f"Enabling CloverCheck v{plugin_version}", timeout=260)
         await expect("Done (", timeout=100)
         await expect("Protection listener registration: move=true, inventory=true, interact=true")
-        restored = int(restart and version == "26.4")
+        restored = int(restart)
         await expect(f"CloverCheck initialized with {restored} persisted active session")
         await command("check reload", "успешно перезагружен")
         if not restored:
             await command("check list", "проверок сейчас нет")
+        elif version != "26.4":
+            await command("check status Fixture", "restore_probe")
+            await command("check clean Fixture", "CLEAN")
+            await command("check history Fixture", "CLEAN")
         if version == "26.4":
             await asyncio.wait_for(exercise(restart), timeout=80)
             if restart:
@@ -84,6 +90,17 @@ async def boot(root, version, jar, restart=False):
         await reader
 
 
+def seed_offline_session(db):
+    now = int(time.time() * 1000)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("""INSERT INTO checks
+            (id, player_uuid, player_name, moderator_name, started_at, deadline_at,
+             reason, state, comment, disconnect_flag, disconnected_at, updated_at)
+            VALUES (?, ?, 'Fixture', 'CONSOLE', ?, ?, 'restore_probe', 'DISCONNECTED', '', 1, ?, ?)""",
+            (str(uuid.uuid4()), str(uuid.uuid4()), now, now + 900000, now, now))
+        conn.commit()
+
+
 def verify(db, version, restart):
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -94,7 +111,8 @@ def verify(db, version, restart):
             count = conn.execute("SELECT count(*) FROM audit_events WHERE event_type='COMMAND_EXECUTION'").fetchone()[0]
             assert count == int(restart), count
         else:
-            assert not rows
+            state = ("COMPLETED", "CLEAN") if restart else ("DISCONNECTED", None)
+            assert [row[1:] for row in rows] == [("restore_probe", *state)], rows
         return [row[0] for row in rows]
 
 
@@ -116,6 +134,8 @@ async def main():
         staged.rename(dist)
     else:
         await boot(root, version, dist)
+    if version != "26.4":
+        seed_offline_session(plugin / "checks.db")
     ids = verify(plugin / "checks.db", version, False)
     await boot(root, version, dist, restart=True)
     assert ids == verify(plugin / "checks.db", version, True)

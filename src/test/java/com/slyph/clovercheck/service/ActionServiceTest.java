@@ -41,4 +41,31 @@ class ActionServiceTest {
             verify(audit).log(eq(snapshot.id()), eq(AuditEventType.INTERNAL_ERROR), isNull(), eq("CONSOLE"), eq("action command not handled root=unhandled"));
         }
     }
+    @Test
+    void unsafeOrReassignedNamesNeverTargetConsoleOrAnotherPlayer() {
+        ConfigService config = mock(ConfigService.class);
+        PluginSettings settings = mock(PluginSettings.class);
+        when(config.settings()).thenReturn(settings);
+        when(settings.actionCommands(CheckResult.LEFT)).thenReturn(List.of("ban %player%", "log %player_uuid%"));
+        AuditService audit = mock(AuditService.class);
+        ConsoleCommandSender console = mock(ConsoleCommandSender.class);
+        var other = mock(org.bukkit.entity.Player.class);
+        when(other.getUniqueId()).thenReturn(UUID.randomUUID());
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getConsoleSender).thenReturn(console);
+            bukkit.when(() -> Bukkit.getPlayerExact("Previous")).thenReturn(other);
+            ActionService actions = new ActionService(config, audit, Logger.getLogger("test"));
+            for (String name : List.of("Previous", "not a name", "@a")) {
+                var snapshot = CheckSession.create(UUID.randomUUID(), name, null, "CONSOLE", Instant.now(),
+                        Duration.ofMinutes(15), "check", null).snapshot();
+                String expected = "log " + snapshot.playerId();
+                bukkit.when(() -> Bukkit.dispatchCommand(console, expected)).thenReturn(true);
+                actions.execute(snapshot, CheckResult.LEFT, console);
+                bukkit.verify(() -> Bukkit.dispatchCommand(console, expected));
+                verify(audit).log(eq(snapshot.id()), eq(AuditEventType.INTERNAL_ERROR), isNull(), eq("CONSOLE"),
+                        eq("unsafe configured action skipped"));
+            }
+            bukkit.verify(() -> Bukkit.dispatchCommand(eq(console), startsWith("ban ")), never());
+        }
+    }
 }

@@ -114,6 +114,12 @@ public final class CheckChatService {
         CheckSession session = current.session();
         boolean moderator = current.role() == CheckChatRouter.Role.MODERATOR;
         UUID peerId = moderator ? session.playerId() : session.moderatorId();
+        Player peer = peerId == null ? null : Bukkit.getPlayer(peerId);
+        Player staff = moderator ? sender : peer;
+        if (staff != null && !staff.hasPermission("clovercheck.start")) {
+            sendLines(sender, currentSettings.sessionChanged(), Map.of());
+            return;
+        }
         String peerName = moderator ? session.playerName() : session.moderatorName();
         String shortId = session.id().substring(0, Math.min(8, session.id().length())).toUpperCase(java.util.Locale.ROOT);
         Map<String, String> placeholders = Map.of(
@@ -129,7 +135,6 @@ public final class CheckChatService {
         Component rendered = messages.render(format, placeholders);
         sender.sendMessage(rendered);
 
-        Player peer = peerId == null ? null : Bukkit.getPlayer(peerId);
         if (peer != null && peer.isOnline()) {
             peer.sendMessage(rendered);
         } else {

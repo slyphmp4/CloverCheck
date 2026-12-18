@@ -101,6 +101,7 @@ public final class SQLiteCheckRepository implements CheckRepository {
                 origin_z = excluded.origin_z,
                 origin_yaw = excluded.origin_yaw,
                 origin_pitch = excluded.origin_pitch
+            WHERE checks.state IN ('STARTING', 'ACTIVE', 'DISCONNECTED')
             """;
 
     private final Path databasePath;
@@ -129,7 +130,7 @@ public final class SQLiteCheckRepository implements CheckRepository {
 
     @Override
     public CompletableFuture<Void> upsert(CheckSessionSnapshot snapshot) {
-        return runAsync(() -> upsertNow(snapshot));
+        return runAsync(() -> upsertNow(snapshot, false));
     }
 
     @Override
@@ -192,7 +193,7 @@ public final class SQLiteCheckRepository implements CheckRepository {
                         SQLException failure = null;
                         for (CheckSessionSnapshot snapshot : snapshots) {
                             try {
-                                upsertNow(snapshot);
+                                upsertNow(snapshot, true);
                             } catch (SQLException exception) {
                                 if (failure == null) failure = exception;
                                 else failure.addSuppressed(exception);
@@ -225,6 +226,12 @@ public final class SQLiteCheckRepository implements CheckRepository {
         if (parent != null) {
             Files.createDirectories(parent);
         }
+        for (String suffix : List.of("", "-wal", "-shm", "-journal")) {
+            Path path = databasePath.resolveSibling(databasePath.getFileName() + suffix);
+            if (Files.isSymbolicLink(path)) {
+                throw new SQLException("Refusing symbolic link in SQLite storage: " + path.getFileName());
+            }
+        }
         Class.forName("org.sqlite.JDBC");
         connection = DriverManager.getConnection("jdbc:sqlite:" + databasePath);
         try (Statement statement = connection.createStatement()) {
@@ -250,11 +257,13 @@ public final class SQLiteCheckRepository implements CheckRepository {
         }
     }
 
-    private void upsertNow(CheckSessionSnapshot snapshot) throws SQLException {
+    private void upsertNow(CheckSessionSnapshot snapshot, boolean shutdown) throws SQLException {
         requireConnection();
         try (PreparedStatement statement = connection.prepareStatement(UPSERT)) {
             bind(statement, snapshot);
-            statement.executeUpdate();
+            if (statement.executeUpdate() != 1 && !shutdown) {
+                throw new SQLException("Check already finalized or write rejected: " + snapshot.id());
+            }
         }
     }
 

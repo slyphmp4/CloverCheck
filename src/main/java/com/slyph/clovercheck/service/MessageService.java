@@ -12,6 +12,8 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -43,6 +45,13 @@ public final class MessageService {
         loaded.load(file);
         if (!loaded.isConfigurationSection("messages") || !loaded.isConfigurationSection("ui")) {
             throw new InvalidConfigurationException("messages.yml must contain messages and ui sections");
+        }
+        try (var source = MessageService.class.getResourceAsStream("/messages.yml")) {
+            if (source != null) {
+                YamlConfiguration defaults = new YamlConfiguration();
+                defaults.load(new InputStreamReader(source, StandardCharsets.UTF_8));
+                loaded.setDefaults(defaults);
+            }
         }
         return () -> messages = loaded;
     }

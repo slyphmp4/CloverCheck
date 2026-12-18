@@ -19,7 +19,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PluginSettingsTest {
     @Test
     void rejectsUnsafeDatabasePath() {
-        assertThrows(IllegalArgumentException.class, () -> settings(new PluginSettings.DatabaseSettings("../checks.db", 10)));
+        for (String file : List.of("../checks.db", "..\\checks.db", "C:outside", ".", "file:checks",
+                "checks.db?mode=memory", "checks.db:other", "checks.db\n", ":memory:")) {
+            assertThrows(IllegalArgumentException.class, () -> new PluginSettings.DatabaseSettings(file, 10), file);
+        }
     }
 
     @Test

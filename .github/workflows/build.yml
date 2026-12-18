@@ -86,9 +86,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [paper, cardboard]
-        mc: ['26.2', '26.3', '26.4']
         include:
+          - {platform: paper, mc: '26.2'}
+          - {platform: paper, mc: '26.3'}
+          - {platform: paper, mc: '26.4'}
+          - {platform: cardboard, mc: '26.2'}
+          - {platform: cardboard, mc: '26.3'}
+          - {platform: cardboard, mc: '26.4'}
           - {platform: purpur, mc: '26.4'}
           - {platform: paper, mc: '26.4', upgrade: '1.1.1'}
     steps:

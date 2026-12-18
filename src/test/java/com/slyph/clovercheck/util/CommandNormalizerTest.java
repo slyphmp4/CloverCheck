@@ -23,4 +23,11 @@ class CommandNormalizerTest {
     void allowsNamespaceOnlyWhenExplicitlyWhitelisted() {
         assertTrue(CommandNormalizer.isAllowed("/minecraft:help", Set.of("minecraft:help")));
     }
+    @Test
+    void doesNotTurnADifferentCommandIntoAnAllowedAlias() {
+        for (String raw : new String[]{"//msg Bob", "/ｍｓｇ Bob", "/msg\tBob", " /msg Bob", "/msg\u0000 Bob"}) {
+            assertFalse(CommandNormalizer.isAllowed(raw, Set.of("msg")), raw);
+        }
+        assertTrue(CommandNormalizer.isAllowed("/MSG Bob привет", Set.of("msg")));
+    }
 }

@@ -56,6 +56,46 @@ class SQLiteCheckRepositoryTest {
         reopened.shutdown(List.of(), Duration.ofSeconds(5));
     }
 
+    @Test
+    void terminalSessionCannotBeReopenedOrFinalizedTwice() {
+        var repository = new SQLiteCheckRepository(tempDir.resolve("final.db"), Logger.getLogger("test"));
+        repository.initializeAndLoadActive().join();
+        try {
+            var session = create("TestPlayer");
+            session.activate(session.startedAt());
+            var active = session.snapshot();
+            repository.upsert(active).join();
+            session.complete(CheckResult.CLEAN, "saved", session.startedAt().plusSeconds(5));
+            repository.upsert(session.snapshot()).join();
+            assertThrows(CompletionException.class, () -> repository.upsert(active).join());
+            assertThrows(CompletionException.class, () -> repository.upsert(session.snapshot()).join());
+            assertEquals(session.snapshot(), repository.findById(session.id()).join().orElseThrow());
+        } finally {
+            repository.shutdown(List.of(), Duration.ofSeconds(5));
+        }
+    }
+
+    @Test
+    void databaseAndSidecarLinksAreRejectedBeforeOpeningSQLite() throws Exception {
+        Path outside = tempDir.resolve("other.txt");
+        java.nio.file.Files.writeString(outside, "preserve");
+        for (String suffix : List.of("", "-wal", "-journal", "-shm")) {
+            Path dir = java.nio.file.Files.createTempDirectory(tempDir, "plugin");
+            try {
+                java.nio.file.Files.createSymbolicLink(dir.resolve("checks.db" + suffix), outside);
+            } catch (UnsupportedOperationException | java.nio.file.FileSystemException unavailable) {
+                org.junit.jupiter.api.Assumptions.abort("Symbolic links unavailable on this filesystem");
+            }
+            var repository = new SQLiteCheckRepository(dir.resolve("checks.db"), Logger.getLogger("test"));
+            try {
+                assertThrows(CompletionException.class, () -> repository.initializeAndLoadActive().join());
+                assertEquals("preserve", java.nio.file.Files.readString(outside));
+            } finally {
+                repository.shutdown(List.of(), Duration.ofSeconds(5));
+            }
+        }
+    }
+
     private static CheckSession create(String playerName) {
         return CheckSession.create(
                 UUID.randomUUID(),

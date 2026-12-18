@@ -232,6 +232,14 @@ messages:
     - "<#E9C66E>⚠  <#C2A65E>|  <white>/check history <игрок>"
   usage-info:
     - "<#E9C66E>⚠  <#C2A65E>|  <white>/check info <id>"
+  usage-confess:
+    - "&7"
+    - "<#E9C66E>Используйте <white>/check confess <#E9C66E>или <white>/check confess confirm"
+    - "&7"
+  teleport-failed:
+    - "&7"
+    - "<#FF5A5A>Не удалось телепортироваться к игроку <white><player>"
+    - "&7"
   usage-teleport:
     - "<#E9C66E>⚠  <#C2A65E>|  <white>/check tp <игрок>"
   complete-target:

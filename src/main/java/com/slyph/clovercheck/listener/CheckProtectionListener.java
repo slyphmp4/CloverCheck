@@ -1,6 +1,7 @@
 package com.slyph.clovercheck.listener;
 
 import com.slyph.clovercheck.config.PluginSettings;
+import com.slyph.clovercheck.model.CheckState;
 import com.slyph.clovercheck.service.CheckSessionService;
 import com.slyph.clovercheck.service.MessageService;
 import com.slyph.clovercheck.session.CheckSession;
@@ -330,7 +331,10 @@ public final class CheckProtectionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onVehicleExit(VehicleExitEvent event) {
-        if (event.getExited() instanceof Player player && freeze(player).vehicle()) event.setCancelled(true);
+        if (event.getExited() instanceof Player player && freeze(player).vehicle()
+                && checks.activeSession(player.getUniqueId()).filter(s -> s.state() == CheckState.ACTIVE).isPresent()) {
+            event.setCancelled(true);
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)

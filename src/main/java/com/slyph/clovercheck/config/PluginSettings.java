@@ -180,7 +180,9 @@ public record PluginSettings(
     public record DatabaseSettings(String file, int historyLimit) {
         public DatabaseSettings {
             Objects.requireNonNull(file, "file");
-            if (file.isBlank() || file.contains("..") || file.contains("/") || file.contains("\\")) {
+            if (file.isBlank() || file.equals(".") || file.contains("..") || file.contains("/")
+                    || file.contains("\\") || file.contains(":") || file.contains("?") || file.contains("#")
+                    || file.chars().anyMatch(Character::isISOControl)) {
                 throw new IllegalArgumentException("database.file must be a file name inside the plugin directory");
             }
             if (historyLimit < 1 || historyLimit > 100) {

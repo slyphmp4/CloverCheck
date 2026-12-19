@@ -83,6 +83,16 @@ public final class ConfigService {
     private PluginSettings readSettings() throws IOException, InvalidConfigurationException {
         YamlConfiguration config = new YamlConfiguration();
         config.load(file);
+        if (config.contains("version") && (!config.isInt("version") || config.getInt("version") > CURRENT_CONFIG_VERSION)) {
+            throw new IllegalArgumentException("Unsupported config.yml version");
+        }
+        if (config.contains("actions") && !config.isConfigurationSection("actions")) {
+            throw new IllegalArgumentException("actions must be a YAML section");
+        }
+        for (CheckResult result : CheckResult.values()) {
+            String key = actionKey(result);
+            if (config.contains(key)) requireTextList(config, key);
+        }
         boolean migrated = migrateConfig(config);
         Set<String> whitelist = readWhitelist(config);
         PluginSettings.FreezeSettings freeze = new PluginSettings.FreezeSettings(
@@ -108,11 +118,7 @@ public final class ConfigService {
         );
         Map<CheckResult, List<String>> actions = new EnumMap<>(CheckResult.class);
         for (CheckResult result : CheckResult.values()) {
-            String key = "actions." + result.name().toLowerCase(Locale.ROOT).replace('_', '-');
-            if (config.contains(key) && !config.isList(key)) {
-                throw new IllegalArgumentException(key + " must be a YAML list");
-            }
-            actions.put(result, List.copyOf(config.getStringList(key)));
+            actions.put(result, config.getStringList(actionKey(result)));
         }
         PluginSettings loaded = new PluginSettings(
                 Duration.ofSeconds(requiredInt(config, "check.duration-seconds")),
@@ -177,14 +183,24 @@ public final class ConfigService {
         return applyDefaults;
     }
 
-    private static Set<String> readWhitelist(YamlConfiguration config) {
-        if (!config.isList("commands.whitelist")) {
-            throw new IllegalArgumentException("commands.whitelist must be a YAML list");
+    private static String actionKey(CheckResult result) {
+        return "actions." + result.name().toLowerCase(Locale.ROOT).replace('_', '-');
+    }
+
+    private static void requireTextList(YamlConfiguration config, String key) {
+        List<?> entries = config.getList(key);
+        if (entries == null || entries.stream().anyMatch(value -> !(value instanceof String text)
+                || text.isBlank() || text.chars().anyMatch(Character::isISOControl))) {
+            throw new IllegalArgumentException(key + " must be a YAML list of non-empty single-line strings");
         }
+    }
+
+    private static Set<String> readWhitelist(YamlConfiguration config) {
+        requireTextList(config, "commands.whitelist");
         Set<String> whitelist = new LinkedHashSet<>();
         for (String raw : config.getStringList("commands.whitelist")) {
-            String root = CommandNormalizer.root(raw);
-            if (root.isBlank()) {
+            String root = CommandNormalizer.root(raw.trim());
+            if (root.isBlank() || raw.trim().contains(" ")) {
                 throw new IllegalArgumentException("commands.whitelist contains an invalid command: " + raw);
             }
             whitelist.add(root);

@@ -35,8 +35,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.logging.Level;
 
@@ -53,6 +55,7 @@ public final class CheckSessionService {
     private final SessionRegistry registry = new SessionRegistry();
     private final Map<UUID, Instant> confessConfirmations = new HashMap<>();
     private final Map<String, Long> reminderBuckets = new HashMap<>();
+    private final Map<UUID, CheckSessionSnapshot> pendingCompletions = new HashMap<>();
     private BukkitTask ticker;
 
     public CheckSessionService(
@@ -89,19 +92,18 @@ public final class CheckSessionService {
             if (player == null || !player.isOnline()) {
                 continue;
             }
+            if (expireIfDue(session, now)) continue;
             if (player.isInsideVehicle()) {
                 player.leaveVehicle();
             }
-            boolean changed = false;
+            boolean changed = session.updatePlayerName(player.getName(), now);
             if (session.state() == CheckState.STARTING) {
-                changed = session.activate(now);
+                changed |= session.activate(now);
             } else if (session.state() == CheckState.DISCONNECTED) {
-                changed = session.reconnect(player.getName(), now);
+                changed |= session.reconnect(player.getName(), now);
                 if (changed) {
                     audit.log(session.id(), AuditEventType.PLAYER_REJOIN, player.getUniqueId(), player.getName(), "session restored after reconnect");
                 }
-            } else {
-                changed = session.updatePlayerName(player.getName(), now);
             }
             if (changed) {
                 persist(session);
@@ -122,6 +124,14 @@ public final class CheckSessionService {
             messages.send(moderator, "cannot-check-yourself");
             return;
         }
+        if (!target.isOnline() || (moderator instanceof Player viewer && !viewer.canSee(target))) {
+            messages.send(moderator, "player-not-found", Map.of("player", target.getName()));
+            return;
+        }
+        if (awaitingSave(target.getUniqueId())) {
+            messages.send(moderator, "storage-pending");
+            return;
+        }
         if (target.isDead()) {
             messages.send(moderator, "player-dead", Map.of("player", target.getName()));
             return;
@@ -134,9 +144,6 @@ public final class CheckSessionService {
         if (normalizedReason == null) {
             messages.send(moderator, "reason-too-long");
             return;
-        }
-        if (target.isInsideVehicle()) {
-            target.leaveVehicle();
         }
         Instant now = Instant.now();
         Location location = target.getLocation();
@@ -165,12 +172,14 @@ public final class CheckSessionService {
             handleRegisterFailure(moderator, target, registerResult);
             return;
         }
+        if (target.isInsideVehicle()) target.leaveVehicle();
         if (!session.activate(now)) {
             audit.log(session.id(), AuditEventType.INTERNAL_ERROR, moderatorId, moderatorName, "failed STARTING to ACTIVE transition");
             return;
         }
         persist(session);
         target.closeInventory();
+        if (session.isTerminal()) return;
         CheckSessionSnapshot snapshot = session.snapshot();
         Map<String, String> placeholders = placeholders(snapshot, now);
         messages.send(moderator, "start-success", placeholders);
@@ -181,6 +190,15 @@ public final class CheckSessionService {
     }
 
     public boolean staffComplete(CommandSender actor, String playerName, CheckResult result, String comment) {
+        String permission = switch (result) {
+            case CANCELLED -> "clovercheck.cancel";
+            case CLEAN, CHEATS_FOUND, REFUSED -> "clovercheck.finish";
+            default -> null;
+        };
+        if (permission == null || !actor.hasPermission(permission)) {
+            messages.send(actor, "no-permission");
+            return false;
+        }
         Optional<CheckSession> found = findActive(playerName);
         if (found.isEmpty()) {
             messages.send(actor, "not-checking", Map.of("player", playerName));
@@ -192,11 +210,27 @@ public final class CheckSessionService {
             return false;
         }
         CheckSession session = found.get();
+        if (session.playerId().equals(actorId(actor))) {
+            messages.send(actor, "cannot-check-yourself");
+            return false;
+        }
+        if (expireIfDue(session, Instant.now())) return false;
         audit.log(session.id(), AuditEventType.STAFF_ACTION, actorId(actor), actorName(actor), "complete=" + result.name());
         return completeInternal(actor, session, result, normalizedComment, result != CheckResult.CANCELLED);
     }
 
+    public boolean canConfirmConfess(UUID playerId) {
+        Instant expiry = confessConfirmations.get(playerId);
+        Instant now = Instant.now();
+        return expiry != null && expiry.isAfter(now) && registry.byPlayer(playerId)
+                .filter(session -> session.state() == CheckState.ACTIVE && session.deadlineAt().isAfter(now)).isPresent();
+    }
+
     public void requestConfess(Player player) {
+        if (!player.hasPermission("clovercheck.confess")) {
+            messages.send(player, "no-permission");
+            return;
+        }
         PluginSettings.ConfessSettings settings = config.settings().confess();
         if (!settings.enabled()) {
             messages.send(player, "confess-disabled");
@@ -207,14 +241,21 @@ public final class CheckSessionService {
             messages.send(player, "not-under-check");
             return;
         }
-        Instant expires = Instant.now().plusSeconds(settings.confirmationSeconds());
-        confessConfirmations.put(player.getUniqueId(), expires);
+        Instant now = Instant.now();
         CheckSession session = optional.get();
+        if (expireIfDue(session, now) || session.state() != CheckState.ACTIVE) return;
+        Instant expires = now.plusSeconds(settings.confirmationSeconds());
+        confessConfirmations.put(player.getUniqueId(), expires);
         audit.log(session.id(), AuditEventType.CONFESS_REQUEST, player.getUniqueId(), player.getName(), "confirmation requested");
         messages.send(player, "confess-confirm", Map.of("seconds", Integer.toString(settings.confirmationSeconds())));
     }
 
     public void confirmConfess(Player player) {
+        if (!player.hasPermission("clovercheck.confess")) {
+            confessConfirmations.remove(player.getUniqueId());
+            messages.send(player, "no-permission");
+            return;
+        }
         if (!config.settings().confess().enabled()) {
             confessConfirmations.remove(player.getUniqueId());
             messages.send(player, "confess-disabled");
@@ -226,7 +267,9 @@ public final class CheckSessionService {
             return;
         }
         Instant expires = confessConfirmations.remove(player.getUniqueId());
-        if (expires == null || !expires.isAfter(Instant.now())) {
+        Instant now = Instant.now();
+        if (expireIfDue(optional.get(), now)) return;
+        if (expires == null || !expires.isAfter(now) || optional.get().state() != CheckState.ACTIVE) {
             messages.send(player, "confess-expired");
             return;
         }
@@ -243,6 +286,14 @@ public final class CheckSessionService {
         }
         CheckSession session = optional.get();
         Instant now = Instant.now();
+        if (Bukkit.isStopping()) {
+            ui.clear(player);
+            return;
+        }
+        if (expireIfDue(session, now)) {
+            ui.clear(player);
+            return;
+        }
         if (!session.disconnect(now)) {
             return;
         }
@@ -268,6 +319,8 @@ public final class CheckSessionService {
         }
         CheckSession session = optional.get();
         Instant now = Instant.now();
+        if (expireIfDue(session, now)) return;
+        if (player.isInsideVehicle()) player.leaveVehicle();
         boolean changed = session.updatePlayerName(player.getName(), now);
         if (session.state() == CheckState.STARTING) {
             changed |= session.activate(now);
@@ -298,6 +351,10 @@ public final class CheckSessionService {
                 audit.log(session.id(), AuditEventType.INTERNAL_ERROR, player.getUniqueId(), player.getName(), "checked player died while session was active"));
     }
 
+    public boolean awaitingSave(UUID playerId) {
+        return pendingCompletions.containsKey(playerId);
+    }
+
     public boolean isChecked(UUID playerId) {
         return registry.byPlayer(playerId).isPresent();
     }
@@ -321,10 +378,7 @@ public final class CheckSessionService {
     public Optional<CheckSession> findActive(String playerName) {
         Player online = Bukkit.getPlayerExact(playerName);
         if (online != null) {
-            Optional<CheckSession> byUuid = registry.byPlayer(online.getUniqueId());
-            if (byUuid.isPresent()) {
-                return byUuid;
-            }
+            return registry.byPlayer(online.getUniqueId());
         }
         return registry.byName(playerName);
     }
@@ -364,6 +418,7 @@ public final class CheckSessionService {
         messages.send(sender, "history-loading", Map.of("player", query));
         int limit = config.settings().database().historyLimit();
         repository.history(query, limit).whenComplete((history, error) -> runSync(() -> {
+            if (!mayReceive(sender, "clovercheck.history")) return;
             if (error != null) {
                 plugin.getLogger().log(Level.SEVERE, "Failed to query CloverCheck history", unwrap(error));
                 messages.send(sender, "storage-error");
@@ -382,6 +437,7 @@ public final class CheckSessionService {
 
     public void showInfo(CommandSender sender, String id) {
         repository.findById(id).whenComplete((snapshot, error) -> runSync(() -> {
+            if (!mayReceive(sender, "clovercheck.info")) return;
             if (error != null) {
                 plugin.getLogger().log(Level.SEVERE, "Failed to query CloverCheck session info", unwrap(error));
                 messages.send(sender, "storage-error");
@@ -395,7 +451,15 @@ public final class CheckSessionService {
         }));
     }
 
+    private boolean mayReceive(CommandSender sender, String permission) {
+        return (!(sender instanceof Player player) || player.isOnline()) && sender.hasPermission(permission);
+    }
+
     public void teleportModerator(Player moderator, String playerName) {
+        if (!moderator.hasPermission("clovercheck.teleport")) {
+            messages.send(moderator, "no-permission");
+            return;
+        }
         if (!config.settings().teleport().moderatorToPlayerEnabled()) {
             messages.send(moderator, "teleport-disabled");
             return;
@@ -406,11 +470,14 @@ public final class CheckSessionService {
             return;
         }
         Player target = Bukkit.getPlayer(optional.get().playerId());
-        if (target == null || !target.isOnline()) {
+        if (target == null || !target.isOnline() || !moderator.canSee(target)) {
             messages.send(moderator, "player-offline", Map.of("player", optional.get().playerName()));
             return;
         }
-        moderator.teleport(target.getLocation());
+        if (moderator.getUniqueId().equals(target.getUniqueId()) || !moderator.teleport(target.getLocation())) {
+            messages.send(moderator, "teleport-failed", Map.of("player", target.getName()));
+            return;
+        }
         audit.log(optional.get().id(), AuditEventType.STAFF_ACTION, moderator.getUniqueId(), moderator.getName(), "teleport to checked player");
         messages.send(moderator, "teleport-success", Map.of("player", target.getName()));
     }
@@ -436,7 +503,9 @@ public final class CheckSessionService {
         ui.hideAll(Bukkit.getOnlinePlayers());
         confessConfirmations.clear();
         reminderBuckets.clear();
-        return registry.activeSessions().stream().map(CheckSession::snapshot).toList();
+        List<CheckSessionSnapshot> snapshots = new ArrayList<>(pendingCompletions.values());
+        registry.activeSessions().stream().map(CheckSession::snapshot).forEach(snapshots::add);
+        return List.copyOf(snapshots);
     }
 
     private void restore(List<CheckSessionSnapshot> restored) {
@@ -452,17 +521,19 @@ public final class CheckSessionService {
         }
     }
 
+    private boolean expireIfDue(CheckSession session, Instant now) {
+        if (session.deadlineAt().isAfter(now)) return false;
+        boolean execute = config.settings().timeoutPolicy() == TimeoutPolicy.EXECUTE_COMMANDS;
+        audit.log(session.id(), AuditEventType.TIMEOUT, null, "CONSOLE", "check duration expired");
+        completeInternal(Bukkit.getConsoleSender(), session, CheckResult.TIMEOUT, "", execute);
+        return true;
+    }
+
     private void tick() {
         Instant now = Instant.now();
         int reminderInterval = config.settings().reminderIntervalSeconds();
         for (CheckSession session : new ArrayList<>(registry.activeSessions())) {
-            if (!session.deadlineAt().isAfter(now)) {
-                boolean execute = config.settings().timeoutPolicy() == TimeoutPolicy.EXECUTE_COMMANDS;
-                audit.log(session.id(), AuditEventType.TIMEOUT, null, "CONSOLE", "check duration expired");
-                completeInternal(Bukkit.getConsoleSender(), session, CheckResult.TIMEOUT, "", execute);
-                continue;
-            }
-            if (session.state() != CheckState.ACTIVE) {
+            if (expireIfDue(session, now) || session.state() != CheckState.ACTIVE) {
                 continue;
             }
             Player player = Bukkit.getPlayer(session.playerId());
@@ -489,28 +560,61 @@ public final class CheckSessionService {
         registry.removeTerminal(session);
         confessConfirmations.remove(session.playerId());
         reminderBuckets.remove(session.id());
-        persist(session);
         CheckSessionSnapshot snapshot = session.snapshot();
-        Map<String, String> placeholders = placeholders(snapshot, now);
+        pendingCompletions.put(session.playerId(), snapshot);
+        List<String> commands = executeActions ? config.settings().actionCommands(result) : List.of();
+        persist(snapshot).whenComplete((ignored, error) -> runSync(() -> {
+            if (error != null) {
+                if (!(actor instanceof Player player) || player.isOnline()) messages.send(actor, "storage-write-failed");
+                return;
+            }
+            pendingCompletions.remove(snapshot.playerId());
+            finishSaved(actor, session, snapshot, commands);
+        }));
         Player target = Bukkit.getPlayer(session.playerId());
-        if (target != null && target.isOnline()) {
-            ui.complete(target, placeholders);
-            messages.send(target, resultMessage("complete-target", result), placeholders);
-        }
-        messages.send(actor, resultMessage("complete-actor", result), placeholders);
-        notifyModerator(session, resultMessage("complete-moderator", result), placeholders);
-        notifyStaff(resultMessage("complete-staff", result), placeholders, session.moderatorId());
+        if (target != null && target.isOnline()) ui.complete(target, placeholders(snapshot, now));
+        return true;
+    }
+
+    private void finishSaved(CommandSender actor, CheckSession session, CheckSessionSnapshot snapshot, List<String> commands) {
+        CheckResult result = snapshot.result();
         AuditEventType eventType = result == CheckResult.CANCELLED ? AuditEventType.SESSION_CANCEL : AuditEventType.SESSION_COMPLETE;
         audit.log(session.id(), eventType, actorId(actor), actorName(actor), "result=" + result.name());
-        if (executeActions) {
-            actions.execute(snapshot, result, actor);
+        Map<String, String> placeholders = placeholders(snapshot, snapshot.endedAt());
+        Player target = Bukkit.getPlayer(session.playerId());
+        if (target != null && target.isOnline()) {
+            messages.send(target, resultMessage("complete-target", result), placeholders);
         }
-        return true;
+        String permission = result == CheckResult.CANCELLED ? "clovercheck.cancel" : "clovercheck.finish";
+        if (!(actor instanceof Player player) || (!session.playerId().equals(player.getUniqueId()) && mayReceive(player, permission))) {
+            messages.send(actor, resultMessage("complete-actor", result), placeholders);
+        }
+        if (!Objects.equals(session.moderatorId(), actorId(actor))) {
+            notifyModerator(session, resultMessage("complete-moderator", result), placeholders);
+        }
+        notifyStaff(resultMessage("complete-staff", result), placeholders, session.moderatorId());
+        if (commands.isEmpty() || Bukkit.isStopping()) return;
+        if (!commands.equals(config.settings().actionCommands(result)) || !authorizedForActions(actor, result)) {
+            audit.log(snapshot.id(), AuditEventType.INTERNAL_ERROR, actorId(actor), actorName(actor),
+                    "actions skipped after a change to permissions or configuration");
+            return;
+        }
+        actions.execute(snapshot, result, actor);
+    }
+
+    private boolean authorizedForActions(CommandSender actor, CheckResult result) {
+        if (result == CheckResult.CONFESSED) {
+            return config.settings().confess().enabled() && actor.hasPermission("clovercheck.confess");
+        }
+        if (result == CheckResult.LEFT) return config.settings().quitPolicy() == QuitPolicy.EXECUTE_COMMANDS;
+        if (result == CheckResult.TIMEOUT) return config.settings().timeoutPolicy() == TimeoutPolicy.EXECUTE_COMMANDS;
+        return mayReceive(actor, "clovercheck.finish");
     }
 
     private void showStatus(CommandSender sender, CheckSession session) {
         Map<String, String> placeholders = placeholders(session.snapshot(), Instant.now());
         messages.send(sender, "status", placeholders);
+        if (session.playerId().equals(actorId(sender))) return;
         Component controls = Component.empty();
         boolean hasControl = false;
         if (sender.hasPermission("clovercheck.finish")) {
@@ -573,7 +677,7 @@ public final class CheckSessionService {
             return;
         }
         Player moderator = Bukkit.getPlayer(session.moderatorId());
-        if (moderator != null && moderator.isOnline()) {
+        if (moderator != null && moderator.isOnline() && moderator.hasPermission("clovercheck.start")) {
             messages.send(moderator, messageKey, placeholders);
         }
     }
@@ -628,10 +732,14 @@ public final class CheckSessionService {
     }
 
     private void persist(CheckSession session) {
-        repository.upsert(session.snapshot()).exceptionally(error -> {
-            plugin.getLogger().log(Level.SEVERE, "Failed to persist CloverCheck session " + session.id(), unwrap(error));
-            audit.log(session.id(), AuditEventType.INTERNAL_ERROR, null, "CONSOLE", "session persistence failed");
-            return null;
+        persist(session.snapshot());
+    }
+
+    private CompletableFuture<Void> persist(CheckSessionSnapshot snapshot) {
+        return repository.upsert(snapshot).whenComplete((ignored, error) -> {
+            if (error == null) return;
+            plugin.getLogger().log(Level.SEVERE, "Failed to persist CloverCheck session " + snapshot.id(), unwrap(error));
+            audit.log(snapshot.id(), AuditEventType.INTERNAL_ERROR, null, "CONSOLE", "session persistence failed");
         });
     }
 

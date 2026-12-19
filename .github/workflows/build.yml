@@ -2,45 +2,122 @@ name: Build
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: clovercheck-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        paper: ['26.2.build.135-stable', '26.3.build.277-stable', '26.4.build.71-alpha']
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Resolve version
-        id: version
-        shell: bash
-        run: |
-          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' build.gradle.kts)"
-          if [ -z "$VERSION" ]; then
-            echo "Unable to resolve plugin version from build.gradle.kts" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Java 25
-        uses: actions/setup-java@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '25'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Build and test
-        run: ./gradlew clean build --warning-mode all
+        run: ./gradlew clean build --no-daemon --warning-mode all -PpaperVersion=${{ matrix.paper }}
 
-      - name: Upload plugin JAR
-        uses: actions/upload-artifact@v4
+      - name: Verify test results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in glob.glob("build/test-results/test/TEST-*.xml")]
+          totals = {k: sum(int(s.get(k)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
+          print(totals)
+          for suite in suites:
+              for case in suite.findall("testcase"):
+                  for error in case.findall("failure"):
+                      print(case.get("name"), error.text[:2000])
+          assert totals["tests"] and not any(totals[k] for k in ("skipped", "failures", "errors"))
+          PY
+
+      - name: Inspect distribution
+        id: dist
+        run: |
+          set -euo pipefail
+          cd build/libs
+          jars=(CloverCheck-*.jar)
+          test "${#jars[@]}" = 1
+          jar="${jars[0]}"
+          version="${jar#CloverCheck-}"
+          version="${version%.jar}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          unzip -p "$jar" plugin.yml | grep -Fx "version: '$version'"
+          unzip -p "$jar" plugin.yml | grep -Fx "api-version: '26.2'"
+          unzip -p "$jar" plugin.yml | grep -Fx "author: slyph"
+          entries="$(unzip -Z -1 "$jar")"
+          grep -Fx 'com/slyph/clovercheck/CloverCheck.class' <<< "$entries"
+          if grep '\.class$' <<< "$entries" | grep -v '^com/slyph/clovercheck/'; then exit 1; fi
+          sha256sum "$jar" | tee SHA256SUMS
+
+      - name: Upload the minimum API build
+        if: matrix.paper == '26.2.build.135-stable'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: CloverCheck-${{ steps.version.outputs.version }}
-          path: build/libs/CloverCheck-${{ steps.version.outputs.version }}.jar
+          name: CloverCheck-${{ steps.dist.outputs.version }}
+          path: |
+            build/libs/CloverCheck-*.jar
+            build/libs/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: paper, mc: '26.2'}
+          - {platform: paper, mc: '26.3'}
+          - {platform: paper, mc: '26.4'}
+          - {platform: cardboard, mc: '26.2'}
+          - {platform: cardboard, mc: '26.3'}
+          - {platform: cardboard, mc: '26.4'}
+          - {platform: purpur, mc: '26.4'}
+          - {platform: paper, mc: '26.4', upgrade: '1.1.1'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: CloverCheck-*
+          merge-multiple: true
+          path: dist
+      - name: Verify distribution and prepare disposable server
+        run: |
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          bash scripts/prepare-server.sh ${{ matrix.platform }} ${{ matrix.mc }} ${{ matrix.upgrade }}
+      - name: Exercise commands and persistence
+        run: python3 -u scripts/smoke.py smoke ${{ matrix.mc }}
+      - name: Upload server logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.platform }}-${{ matrix.mc }}-${{ matrix.upgrade || 'current' }}
+          path: smoke/*.log
+          if-no-files-found: ignore

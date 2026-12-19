@@ -176,10 +176,12 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         if (!permission(sender, "clovercheck.confess")) return true;
-        if (args.length >= 2 && args[1].equalsIgnoreCase("confirm")) {
+        if (args.length == 1) {
+            checks.requestConfess(player);
+        } else if (args.length == 2 && args[1].equalsIgnoreCase("confirm")) {
             checks.confirmConfess(player);
         } else {
-            checks.requestConfess(player);
+            messages.send(player, "usage-confess");
         }
         return true;
     }
@@ -238,17 +240,22 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public @Nullable List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
+        if (args.length == 0) return List.of();
         if (args.length == 1) {
             List<String> options = new ArrayList<>();
             add(options, sender, "clovercheck.finish", "clean", "cheats", "refuse");
             add(options, sender, "clovercheck.cancel", "cancel");
-            add(options, sender, "clovercheck.status", "status");
+            if (sender instanceof Player player && checks.isChecked(player.getUniqueId())) {
+                options.add("status");
+            } else {
+                add(options, sender, "clovercheck.status", "status");
+            }
             add(options, sender, "clovercheck.list", "list");
             add(options, sender, "clovercheck.history", "history");
             add(options, sender, "clovercheck.info", "info");
             add(options, sender, "clovercheck.reload", "reload");
-            add(options, sender, "clovercheck.teleport", "tp");
-            if (sender instanceof Player player && checks.isChecked(player.getUniqueId()) && sender.hasPermission("clovercheck.confess")) {
+            if (canTeleport(sender)) options.add("tp");
+            if (canConfess(sender)) {
                 options.add("confess");
             }
             if (hasStartAccess(sender)) {
@@ -258,8 +265,8 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
         if (args.length == 2) {
-            if (sub.equals("confess") && sender instanceof Player player
-                    && checks.isChecked(player.getUniqueId()) && sender.hasPermission("clovercheck.confess")) {
+            if (sub.equals("confess") && sender instanceof Player player && canConfess(sender)
+                    && checks.canConfirmConfess(player.getUniqueId())) {
                 return filter(List.of("confirm"), args[1]);
             }
             if (sub.equals("start") && hasStartAccess(sender)) {
@@ -274,11 +281,15 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
             if (sub.equals("status") && sender.hasPermission("clovercheck.status")) {
                 return filter(checks.activeSessions().stream().map(session -> session.playerName()).toList(), args[1]);
             }
-            if (sub.equals("tp") && sender.hasPermission("clovercheck.teleport")) {
-                return filter(checks.activeSessions().stream().map(session -> session.playerName()).toList(), args[1]);
+            if (sub.equals("tp") && sender instanceof Player viewer && canTeleport(viewer)) {
+                return filter(Bukkit.getOnlinePlayers().stream()
+                        .filter(target -> visible(sender, target) && checks.isChecked(target.getUniqueId()))
+                        .filter(target -> !target.getUniqueId().equals(viewer.getUniqueId()))
+                        .map(Player::getName).toList(), args[1]);
             }
             if (sub.equals("history") && sender.hasPermission("clovercheck.history")) {
-                return filter(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList(), args[1]);
+                return filter(Bukkit.getOnlinePlayers().stream().filter(target -> visible(sender, target))
+                        .map(Player::getName).toList(), args[1]);
             }
             if (sub.equals("info") && sender.hasPermission("clovercheck.info")) {
                 return filter(checks.activeSessions().stream().map(session -> session.id()).toList(), args[1]);
@@ -287,9 +298,24 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
         return List.of();
     }
 
+    private boolean canTeleport(CommandSender sender) {
+        return sender instanceof Player && sender.hasPermission("clovercheck.teleport")
+                && config.settings().teleport().moderatorToPlayerEnabled();
+    }
+
+    private boolean canConfess(CommandSender sender) {
+        return sender instanceof Player player && sender.hasPermission("clovercheck.confess")
+                && config.settings().confess().enabled() && checks.isChecked(player.getUniqueId());
+    }
+
+    private static boolean visible(CommandSender sender, Player target) {
+        return !(sender instanceof Player viewer) || viewer.canSee(target);
+    }
+
     private List<String> startablePlayers(CommandSender sender) {
         return Bukkit.getOnlinePlayers().stream()
-                .filter(player -> !checks.isChecked(player.getUniqueId()))
+                .filter(target -> visible(sender, target) && !target.isDead())
+                .filter(player -> !checks.isChecked(player.getUniqueId()) && !checks.awaitingSave(player.getUniqueId()))
                 .filter(player -> !(sender instanceof Player self) || !self.getUniqueId().equals(player.getUniqueId()))
                 .filter(player -> !player.hasPermission("clovercheck.bypass") || sender.hasPermission("clovercheck.override-bypass"))
                 .map(Player::getName)
@@ -298,6 +324,7 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
 
     private List<String> activeTargets(CommandSender sender) {
         return checks.activeSessions().stream()
+                .filter(session -> !(sender instanceof Player viewer) || !viewer.getUniqueId().equals(session.playerId()))
                 .map(session -> session.playerName())
                 .filter(name -> !isSelfTarget(sender, name))
                 .toList();

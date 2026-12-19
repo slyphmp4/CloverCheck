@@ -1,25 +1,31 @@
-# CloverCheck
+# CloverCheck 1.3.0
 
-CloverCheck is a manual cheat-check workflow plugin for Minecraft/Paper 26.2. It does not detect KillAura, Reach, Fly, Speed, or other cheats automatically. It gives moderators a controlled, auditable workflow for checking a player manually.
+CloverCheck helps moderators run manual checks. It isolates the conversation, restricts gameplay during a check and records the outcome in SQLite. A moderator decides whether a player cheated.
 
-## Requirements
+## Installation and upgrades
 
-- Minecraft/Paper 26.2
-- Cardboard 26.2.19 or newer when running on Cardboard
-- Java 25
-- Gradle 9.7.1 via the included wrapper
+Use **one** `CloverCheck-1.3.0.jar` on Minecraft **26.2, 26.3 or 26.4** with **Java 25**. The plugin compiles against the oldest supported Paper API and declares `api-version: '26.2'`. The CI matrix uses the following server builds.
 
-Gameplay protection uses public Bukkit/Paper event APIs. Checked players are held at a fixed XYZ position while still being able to rotate their camera, and protected actions are blocked through cancellable Bukkit events.
+| Minecraft | Paper | Fabric + [Cardboard](https://github.com/slyphmp4/Cardboard/releases) | Purpur |
+| --- | --- | --- | --- |
+| 26.2 | 135 stable | 26.2.27 | — |
+| 26.3 | 277 stable | 26.3.1 | — |
+| 26.4 | 71 alpha | 26.4.1 | 2667 |
 
-Cardboard 26.2.19 includes the event-cancellation and API-parity fixes CloverCheck relies on. Two small public-API compatibility paths are intentionally retained for the current Cardboard runtime: client-side Blindness is refreshed through `Player#sendPotionEffectChange(...)`, and the Adventure BossBar is recreated on each one-second UI refresh because live mutation of the existing Adventure BossBar is not yet reliably propagated by Cardboard. These paths do not use NMS, CraftBukkit internals, command fallbacks, or per-tick isolation.
+The Paper 26.4 check uses the exact 26.4 release line. Other patch versions and Folia are outside this matrix.
 
-The isolated check-chat path is the other intentional compatibility exception: on Fabric/Cardboard, CloverCheck uses a small reflective bridge for the legacy Bukkit chat event because that runtime does not currently expose the same `AsyncChatEvent` path used on Paper.
+1. Stop the server and back up the entire `plugins/CloverCheck/` directory, including the configured database.
+2. Replace the old plugin JAR in `plugins/`. Keep the data directory. With Fabric, install the matching Cardboard and Fabric API builds in `mods/`.
+3. Review the configured actions, especially `left` and `confessed`. Start the server and check `/check list` and `/check history <player>`.
 
-The current protection, isolated chat, fixed-position freeze, Blindness, Title/Subtitle, ActionBar, inventory restrictions, interaction restrictions, and one-second BossBar countdown have been smoke-tested on a live Cardboard 26.2 server runtime.
+Version 5 of `config.yml`, existing `messages.yml` and `chat.yml`, the SQLite schema, permissions and command aliases are retained. Missing message keys use the bundled defaults. Changes to the database path require a restart.
+
+Checked players can rotate their camera while movement is restricted. Paper uses Adventure for chat and BossBars. On Cardboard the plugin uses Bukkit chat events, updates a single Bukkit BossBar per player and refreshes client-side Blindness. This keeps the countdown visible without recreating the bar each second.
 
 ## Commands
 
-- `/check <player> [reason...]` - start a check
+- `/check <player> [reason...]` or `/check start <player> [reason...]` - start a check
+- `/check tp <player>` - teleport a moderator to a visible checked player when enabled
 - `/check clean <player>` - finish as clean
 - `/check cheats <player> [comment...]` - finish with cheats found
 - `/check refuse <player> [comment...]` - finish as refused
@@ -49,9 +55,9 @@ actions:
     - "tempban %player% 3d Читы, признался"
 ```
 
-The default commands assume that the server provides a `tempban` command. If the installed punishment plugin uses another syntax, replace these lines with the required commands. Available safe placeholders are `%player%`, `%player_uuid%`, `%moderator%`, and `%session_id%`.
+The default commands require a server plugin that provides `tempban`. If the installed punishment plugin uses another syntax, replace these lines with the required commands. Available placeholders are `%player%`, `%player_uuid%`, `%moderator%`, and `%session_id%`.
 
-Leaving a check uses `quit.policy: EXECUTE_COMMANDS`. Config version 4 is automatically migrated to version 5 only when the previous quit/action values still match the untouched CloverCheck defaults; customized punishment settings are preserved.
+Leaving a check uses `quit.policy: EXECUTE_COMMANDS`. Config version 4 is automatically migrated to version 5 with new punishment defaults applied only when the old defaults are untouched. Customized punishment settings are preserved.
 
 Confession remains a two-step flow to prevent accidental punishment: `/check confess` requests confirmation and `/check confess confirm` applies the `CONFESSED` result and its configured actions.
 
@@ -66,29 +72,22 @@ console:
 
 When disabled, console/RCON cannot start a check and start targets are not exposed through tab completion. Other console-safe administrative commands are unaffected. Existing configs that do not contain this option are treated as `false`.
 
-## Persistence and audit
+## Persistence and actions
 
-Session history and active-session recovery use SQLite. SQL operations run on a dedicated single-thread executor and values are bound with prepared statements. Audit events are stored separately and mirrored to the plugin logger.
+SQLite work runs on a dedicated executor. Completed records cannot be reopened by a delayed write. A pending result prevents starting another check on the same player. If a final write fails, CloverCheck logs the failure, suppresses the commands and retains the result for a final save attempt at shutdown.
 
-## Safety defaults
+Commands run on the server thread after the result has been stored. Changes to the relevant permissions, action list or policy can cancel pending actions. Use `%player_uuid%` where the punishment plugin supports UUIDs. Name-based substitutions require a standard Java player name and must agree with online identities. Command failures are logged and audited. Review the history and punishment plugin logs after an interrupted shutdown, as stored actions are never automatically replayed.
 
-Leaving an active check executes the configured `LEFT` actions, confirmed confession executes the configured `CONFESSED` actions, timeout policy defaults to `MARK_AS_TIMEOUT`, moderator teleport is disabled until explicitly enabled, and starting checks from console/RCON is disabled until explicitly enabled. Action command failures are logged and audited instead of being silently ignored.
+A check that has reached its deadline uses the timeout policy, including when a player disconnects at that point. The default is `MARK_AS_TIMEOUT`. Normal server shutdown does not count as leaving a check.
 
-## Build
+## Build and verification
 
 ```bash
 ./gradlew clean build
 ```
 
-The production JAR is produced by the Shadow task and contains the SQLite JDBC driver. Paper/Adventure server APIs are not bundled.
+The Gradle 9.9.4 wrapper builds `build/libs/CloverCheck-1.3.0.jar`. The server supplies Paper/Bukkit, Adventure and SQLite JDBC. JUnit, Mockito and the explicit SQLite test driver are test dependencies only.
 
-## Maintenance release 1.1.1
+[Build](.github/workflows/build.yml) compiles and tests all three Paper APIs. Every server job downloads the same 26.2 artifact and verifies its checksum. Disposable servers test two boots, commands, session recovery and database integrity. Local clients on 26.3 and 26.4 also exercise the countdown, restricted commands, isolated chat, two-step confirmation, timeouts and departures. Harmless action markers replace the punishment commands on the test servers. A separate Paper 26.4 job upgrades the published 1.1.1 JAR in place.
 
-- Configuration reload validates all three YAML files before applying runtime changes. Invalid version-4 configs are not rewritten by migration.
-- Disabled confession cannot be confirmed using an earlier confirmation request.
-- Action command exceptions are logged and audited without skipping subsequent configured actions.
-- Freeze anchors follow the current session and allowed teleports. Restored `STARTING` sessions activate when their player joins.
-- Player quit clears check UI/effect state; reload and shutdown clear Titles/ActionBars only for players whose UI was shown by CloverCheck.
-- The SQLite driver is updated to 3.53.4.0. History uses an indexed case-insensitive lookup, and connection closure proceeds even when final writes fail or the shutdown wait expires.
-
-The detailed audit and verification limits are recorded in [MODERNIZATION_AUDIT.md](MODERNIZATION_AUDIT.md). The maintenance changes require a live smoke test on the deployment's Paper/Cardboard runtime; the earlier Cardboard smoke-test statement above applies to the original implementation.
+Only a successful push build of the current `main` commit is eligible for [automatic release](.github/workflows/release.yml).

@@ -1,72 +1,49 @@
 name: Release
 
 on:
-  push:
-    branches:
-      - main
+  workflow_run:
+    workflows: [Build]
+    branches: [main]
+    types: [completed]
 
 permissions:
+  actions: read
   contents: write
+
+concurrency:
+  group: clovercheck-release
+  cancel-in-progress: false
 
 jobs:
   release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Resolve version
-        id: version
-        shell: bash
-        run: |
-          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' build.gradle.kts)"
-          if [ -z "$VERSION" ]; then
-            echo "Unable to resolve plugin version from build.gradle.kts" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Check existing release
-        id: release
+      - name: Publish the tested main artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        shell: bash
+          GH_REPO: ${{ github.repository }}
+          BUILD_ID: ${{ github.event.workflow_run.id }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Setup Java 25
-        if: steps.release.outputs.exists != 'true'
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '25'
-
-      - name: Setup Gradle
-        if: steps.release.outputs.exists != 'true'
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Build and test
-        if: steps.release.outputs.exists != 'true'
-        run: ./gradlew clean build --warning-mode all
-
-      - name: Publish release
-        if: steps.release.outputs.exists != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
-        shell: bash
-        run: |
-          JAR="build/libs/CloverCheck-$VERSION.jar"
-          test -f "$JAR"
-          gh release create "$TAG" "$JAR#CloverCheck-$VERSION.jar" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "CloverCheck $VERSION" \
-            --generate-notes
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$COMMIT" || exit 0
+          gh run download "$BUILD_ID" --pattern 'CloverCheck-*' --dir dist
+          shopt -s globstar nullglob
+          jars=(dist/**/CloverCheck-*.jar)
+          test "${#jars[@]}" = 1
+          cd "$(dirname "${jars[0]}")"
+          jar="$(basename "${jars[0]}")"
+          version="${jar#CloverCheck-}"
+          version="${version%.jar}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum --strict --check SHA256SUMS
+          sha256sum "$jar" | cmp - SHA256SUMS
+          unzip -p "$jar" plugin.yml | grep -Fx "version: '$version'"
+          if gh release view "v$version" >/dev/null 2>&1; then exit 0; fi
+          gh release create "v$version" "$jar" SHA256SUMS --target "$COMMIT" \
+            --title "CloverCheck $version" --generate-notes

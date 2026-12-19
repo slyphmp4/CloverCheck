@@ -61,4 +61,30 @@ class ConfigServiceTest {
         assertEquals("checks.db", config.settings().database().file());
         assertEquals(20, config.settings().database().historyLimit());
     }
+    @Test
+    void malformedActionListsCannotTriggerMigrationOrDropCustomActions() throws Exception {
+        Path file = directory.resolve("config.yml");
+        try (var source = getClass().getResourceAsStream("/config.yml")) {
+            Files.copy(source, file);
+        }
+        JavaPlugin plugin = mock(JavaPlugin.class);
+        when(plugin.getDataFolder()).thenReturn(directory.toFile());
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("test"));
+        ConfigService config = new ConfigService(plugin);
+        assertTrue(config.loadInitial());
+        var previous = config.settings();
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.load(file.toFile());
+        yaml.set("version", 4);
+        yaml.set("quit.policy", "NOTIFY_ONLY");
+        yaml.set("actions.left", List.of());
+        for (Object invalid : List.of(List.of(java.util.Map.of("bad", "entry")), List.of("one\ntwo"), "tempban")) {
+            yaml.set("actions.confessed", invalid);
+            yaml.save(file.toFile());
+            String before = Files.readString(file);
+            assertFalse(config.reload().success());
+            assertSame(previous, config.settings());
+            assertEquals(before, Files.readString(file));
+        }
+    }
 }

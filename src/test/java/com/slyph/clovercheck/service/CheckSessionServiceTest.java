@@ -15,6 +15,8 @@ import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -82,6 +84,7 @@ class CheckSessionServiceTest {
             verify(ui).clear(player);
         }
     }
+
     @Test
     void restoredStartingSessionUpdatesNameEvenWhenAlreadyOnline() {
         var service = service();
@@ -217,6 +220,58 @@ class CheckSessionServiceTest {
     }
 
     @Test
+    void expiredSessionDoesNotResumeOrRefreezeThePlayer() {
+        var expired = CheckSession.create(session.playerId(), "Player", null, "CONSOLE",
+                Instant.now().minusSeconds(10), Duration.ofSeconds(1), "expired", null);
+        expired.activate(expired.startedAt());
+        service();
+        var service = new CheckSessionService(plugin, config, messages, repository, mock(AuditService.class),
+                actions, ui, List.of(expired.snapshot()));
+        var console = mock(ConsoleCommandSender.class);
+        var scheduler = syncScheduler();
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getScheduler).thenReturn(scheduler);
+            bukkit.when(Bukkit::getConsoleSender).thenReturn(console);
+            service.handleJoin(player);
+            verify(repository).upsert(argThat(row -> row.result() == CheckResult.TIMEOUT));
+            verify(player, never()).closeInventory();
+            verify(ui, never()).showResume(any(), anyMap(), anyFloat());
+            verifyNoInteractions(actions);
+            assertFalse(service.isChecked(session.playerId()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"permission", "configuration", "disconnect"})
+    void pendingStaffActionsRequireTheOriginalSettingsAndCurrentAccess(String change) {
+        session.activate(Instant.now());
+        var service = service();
+        var staff = mock(Player.class);
+        when(staff.getUniqueId()).thenReturn(UUID.randomUUID());
+        when(staff.getName()).thenReturn("Staff");
+        when(staff.isOnline()).thenReturn(true);
+        when(staff.hasPermission("clovercheck.finish")).thenReturn(true);
+        when(settings.actionCommands(CheckResult.CHEATS_FOUND)).thenReturn(List.of("say accepted"));
+        var saved = new CompletableFuture<Void>();
+        when(repository.upsert(any())).thenReturn(saved);
+        var scheduler = syncScheduler();
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getScheduler).thenReturn(scheduler);
+            assertTrue(service.staffComplete(staff, "Player", CheckResult.CHEATS_FOUND, "test"));
+            assertTrue(service.awaitingSave(session.playerId()));
+            switch (change) {
+                case "configuration" -> when(settings.actionCommands(CheckResult.CHEATS_FOUND)).thenReturn(List.of("say changed"));
+                case "permission" -> when(staff.hasPermission("clovercheck.finish")).thenReturn(false);
+                case "disconnect" -> when(staff.isOnline()).thenReturn(false);
+            }
+            saved.complete(null);
+            assertFalse(service.awaitingSave(session.playerId()));
+            verifyNoInteractions(actions);
+            if (!change.equals("configuration")) verifyNoInteractions(messages);
+        }
+    }
+
+    @Test
     void commandsWaitForTheTerminalWriteAndRunOnce() {
         session.activate(Instant.now());
         var service = service();
@@ -252,6 +307,12 @@ class CheckSessionServiceTest {
             service.requestConfess(player);
             service.confirmConfess(player);
             verifyNoInteractions(actions);
+            assertTrue(service.awaitingSave(session.playerId()));
+            var console = mock(ConsoleCommandSender.class);
+            when(console.hasPermission("clovercheck.start")).thenReturn(true);
+            when(player.isOnline()).thenReturn(true);
+            service.start(console, player, "new");
+            verify(messages).send(console, "storage-pending");
             assertEquals(CheckResult.CONFESSED, service.shutdown().getFirst().result());
         }
     }

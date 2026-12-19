@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -91,6 +92,7 @@ public final class CheckSessionService {
             if (player == null || !player.isOnline()) {
                 continue;
             }
+            if (expireIfDue(session, now)) continue;
             if (player.isInsideVehicle()) {
                 player.leaveVehicle();
             }
@@ -98,7 +100,7 @@ public final class CheckSessionService {
             if (session.state() == CheckState.STARTING) {
                 changed |= session.activate(now);
             } else if (session.state() == CheckState.DISCONNECTED) {
-                changed = session.reconnect(player.getName(), now);
+                changed |= session.reconnect(player.getName(), now);
                 if (changed) {
                     audit.log(session.id(), AuditEventType.PLAYER_REJOIN, player.getUniqueId(), player.getName(), "session restored after reconnect");
                 }
@@ -126,8 +128,8 @@ public final class CheckSessionService {
             messages.send(moderator, "player-not-found", Map.of("player", target.getName()));
             return;
         }
-        if (pendingCompletions.containsKey(target.getUniqueId())) {
-            messages.send(moderator, "storage-error");
+        if (awaitingSave(target.getUniqueId())) {
+            messages.send(moderator, "storage-pending");
             return;
         }
         if (target.isDead()) {
@@ -317,6 +319,8 @@ public final class CheckSessionService {
         }
         CheckSession session = optional.get();
         Instant now = Instant.now();
+        if (expireIfDue(session, now)) return;
+        if (player.isInsideVehicle()) player.leaveVehicle();
         boolean changed = session.updatePlayerName(player.getName(), now);
         if (session.state() == CheckState.STARTING) {
             changed |= session.activate(now);
@@ -345,6 +349,10 @@ public final class CheckSessionService {
     public void handleCheckedDeath(Player player) {
         registry.byPlayer(player.getUniqueId()).ifPresent(session ->
                 audit.log(session.id(), AuditEventType.INTERNAL_ERROR, player.getUniqueId(), player.getName(), "checked player died while session was active"));
+    }
+
+    public boolean awaitingSave(UUID playerId) {
+        return pendingCompletions.containsKey(playerId);
     }
 
     public boolean isChecked(UUID playerId) {
@@ -557,7 +565,7 @@ public final class CheckSessionService {
         List<String> commands = executeActions ? config.settings().actionCommands(result) : List.of();
         persist(snapshot).whenComplete((ignored, error) -> runSync(() -> {
             if (error != null) {
-                if (!(actor instanceof Player player) || player.isOnline()) messages.send(actor, "storage-error");
+                if (!(actor instanceof Player player) || player.isOnline()) messages.send(actor, "storage-write-failed");
                 return;
             }
             pendingCompletions.remove(snapshot.playerId());
@@ -577,10 +585,11 @@ public final class CheckSessionService {
         if (target != null && target.isOnline()) {
             messages.send(target, resultMessage("complete-target", result), placeholders);
         }
-        if (!(actor instanceof Player player) || (player.isOnline() && !session.playerId().equals(player.getUniqueId()))) {
+        String permission = result == CheckResult.CANCELLED ? "clovercheck.cancel" : "clovercheck.finish";
+        if (!(actor instanceof Player player) || (!session.playerId().equals(player.getUniqueId()) && mayReceive(player, permission))) {
             messages.send(actor, resultMessage("complete-actor", result), placeholders);
         }
-        if (!java.util.Objects.equals(session.moderatorId(), actorId(actor))) {
+        if (!Objects.equals(session.moderatorId(), actorId(actor))) {
             notifyModerator(session, resultMessage("complete-moderator", result), placeholders);
         }
         notifyStaff(resultMessage("complete-staff", result), placeholders, session.moderatorId());

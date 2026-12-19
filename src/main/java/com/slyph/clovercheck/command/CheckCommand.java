@@ -281,8 +281,11 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
             if (sub.equals("status") && sender.hasPermission("clovercheck.status")) {
                 return filter(checks.activeSessions().stream().map(session -> session.playerName()).toList(), args[1]);
             }
-            if (sub.equals("tp") && canTeleport(sender)) {
-                return filter(activeTargets(sender), args[1]);
+            if (sub.equals("tp") && sender instanceof Player viewer && canTeleport(viewer)) {
+                return filter(Bukkit.getOnlinePlayers().stream()
+                        .filter(target -> visible(sender, target) && checks.isChecked(target.getUniqueId()))
+                        .filter(target -> !target.getUniqueId().equals(viewer.getUniqueId()))
+                        .map(Player::getName).toList(), args[1]);
             }
             if (sub.equals("history") && sender.hasPermission("clovercheck.history")) {
                 return filter(Bukkit.getOnlinePlayers().stream().filter(target -> visible(sender, target))
@@ -312,7 +315,7 @@ public final class CheckCommand implements CommandExecutor, TabCompleter {
     private List<String> startablePlayers(CommandSender sender) {
         return Bukkit.getOnlinePlayers().stream()
                 .filter(target -> visible(sender, target) && !target.isDead())
-                .filter(player -> !checks.isChecked(player.getUniqueId()))
+                .filter(player -> !checks.isChecked(player.getUniqueId()) && !checks.awaitingSave(player.getUniqueId()))
                 .filter(player -> !(sender instanceof Player self) || !self.getUniqueId().equals(player.getUniqueId()))
                 .filter(player -> !player.hasPermission("clovercheck.bypass") || sender.hasPermission("clovercheck.override-bypass"))
                 .map(Player::getName)

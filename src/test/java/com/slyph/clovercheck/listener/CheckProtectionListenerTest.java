@@ -7,9 +7,14 @@ import com.slyph.clovercheck.session.CheckSession;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -39,6 +44,32 @@ class CheckProtectionListenerTest {
         PlayerMoveEvent event = new PlayerMoveEvent(player, new Location(world, from, 64, 0), new Location(world, to, 64, 0, 90, 20));
         listener.onMove(event);
         return event.getTo();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ClickType.class, names = {"SHIFT_LEFT", "SHIFT_RIGHT", "NUMBER_KEY", "DOUBLE_CLICK", "SWAP_OFFHAND"})
+    void inventoryFreezeCoversSpecialClicksOnlyDuringTheCheck(ClickType type) {
+        startSession();
+        when(settings.inventory()).thenReturn(true);
+        var click = mock(InventoryClickEvent.class);
+        when(click.getWhoClicked()).thenReturn(player);
+        when(click.getClick()).thenReturn(type);
+        listener.onInventoryClick(click);
+        when(checks.activeSession(id)).thenReturn(Optional.empty());
+        listener.onInventoryClick(click);
+        verify(click, times(1)).setCancelled(true);
+    }
+
+    @Test
+    void inventoryFreezeCancelsDragsOnlyWhenEnabled() {
+        startSession();
+        var drag = mock(InventoryDragEvent.class);
+        when(drag.getWhoClicked()).thenReturn(player);
+        when(settings.inventory()).thenReturn(true);
+        listener.onInventoryDrag(drag);
+        when(settings.inventory()).thenReturn(false);
+        listener.onInventoryDrag(drag);
+        verify(drag, times(1)).setCancelled(true);
     }
 
     @Test

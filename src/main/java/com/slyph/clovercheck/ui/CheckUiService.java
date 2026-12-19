@@ -7,14 +7,16 @@ import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.sound.Sound;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.title.Title;
 import org.bukkit.Bukkit;
+import org.bukkit.boss.BarColor;
+import org.bukkit.boss.BarStyle;
 import org.bukkit.entity.Player;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -26,13 +28,16 @@ public final class CheckUiService {
     private static final int CHECK_BLINDNESS_DURATION_TICKS = 80;
     private static final int CHECK_BLINDNESS_REFRESH_THRESHOLD_TICKS = 40;
     private static final int PERSISTENT_TITLE_STAY_TICKS = 40;
+    private static final LegacyComponentSerializer BOSS_BAR_TEXT = LegacyComponentSerializer.builder()
+            .hexColors().useUnusualXRepeatedCharacterHexFormat().build();
 
     private final ConfigService config;
     private final MessageService messages;
     private final Logger logger;
     private final boolean cardboardRuntime;
     private final Map<UUID, BossBar> bossBars = new HashMap<>();
-    private final Map<UUID, BlindnessSnapshot> blindnessBeforeCheck = new HashMap<>();
+    private final Map<UUID, org.bukkit.boss.BossBar> cardboardBossBars = new HashMap<>();
+    private final Set<UUID> blindnessPlayers = new HashSet<>();
     private final Set<UUID> titlePlayers = new HashSet<>();
     private final Set<UUID> actionBarPlayers = new HashSet<>();
     private boolean bossBarSupported = true;
@@ -41,7 +46,6 @@ public final class CheckUiService {
     private boolean titleFailureLogged;
     private boolean blindnessSupported = true;
     private boolean blindnessFailureLogged;
-    private boolean blindnessSnapshotFailureLogged;
     private boolean blindnessApplicationFailureLogged;
 
     public CheckUiService(ConfigService config, MessageService messages, Logger logger) {
@@ -87,6 +91,14 @@ public final class CheckUiService {
     }
 
     public void hide(Player player) {
+        org.bukkit.boss.BossBar cardboardBar = cardboardBossBars.remove(player.getUniqueId());
+        if (cardboardBar != null) {
+            try {
+                cardboardBar.removeAll();
+            } catch (RuntimeException exception) {
+                disableBossBar(exception);
+            }
+        }
         BossBar bossBar = bossBars.remove(player.getUniqueId());
         if (bossBar == null) {
             return;
@@ -103,7 +115,8 @@ public final class CheckUiService {
             clear(player);
         }
         bossBars.clear();
-        blindnessBeforeCheck.clear();
+        cardboardBossBars.clear();
+        blindnessPlayers.clear();
         titlePlayers.clear();
         actionBarPlayers.clear();
     }
@@ -119,13 +132,13 @@ public final class CheckUiService {
             BossBar.Overlay overlay = BossBar.Overlay.valueOf(settings.overlay());
             Component name = messages.component("ui.bossbar.text", placeholders);
             float normalizedProgress = clamp(progress);
+            if (cardboardRuntime) {
+                showOrUpdateCardboardBossBar(player, name, normalizedProgress, color, overlay);
+                return;
+            }
             BossBar bossBar = bossBars.get(player.getUniqueId());
             if (bossBar == null) {
                 showNewBossBar(player, name, normalizedProgress, color, overlay);
-                return;
-            }
-            if (cardboardRuntime) {
-                recreateBossBar(player, bossBar, name, normalizedProgress, color, overlay);
                 return;
             }
             bossBar.name(name);
@@ -149,18 +162,34 @@ public final class CheckUiService {
         bossBars.put(player.getUniqueId(), created);
     }
 
-    private void recreateBossBar(
+    private void showOrUpdateCardboardBossBar(
             Player player,
-            BossBar current,
             Component name,
             float progress,
             BossBar.Color color,
             BossBar.Overlay overlay
     ) {
-        player.hideBossBar(current);
-        BossBar replacement = BossBar.bossBar(name, progress, color, overlay);
-        player.showBossBar(replacement);
-        bossBars.put(player.getUniqueId(), replacement);
+        BarColor barColor = BarColor.valueOf(color.name());
+        BarStyle style = switch (overlay) {
+            case PROGRESS -> BarStyle.SOLID;
+            case NOTCHED_6 -> BarStyle.SEGMENTED_6;
+            case NOTCHED_10 -> BarStyle.SEGMENTED_10;
+            case NOTCHED_12 -> BarStyle.SEGMENTED_12;
+            case NOTCHED_20 -> BarStyle.SEGMENTED_20;
+        };
+        String title = BOSS_BAR_TEXT.serialize(name);
+        org.bukkit.boss.BossBar bar = cardboardBossBars.get(player.getUniqueId());
+        if (bar == null) {
+            bar = Bukkit.createBossBar(title, barColor, style);
+            cardboardBossBars.put(player.getUniqueId(), bar);
+            bar.setProgress(progress);
+            bar.addPlayer(player);
+        } else {
+            bar.setTitle(title);
+            bar.setColor(barColor);
+            bar.setStyle(style);
+            bar.setProgress(progress);
+        }
     }
 
     private void showStartTitle(Player player, Map<String, String> placeholders) {
@@ -235,9 +264,9 @@ public final class CheckUiService {
     }
 
     private void ensureCardboardBlindness(Player player) {
-        blindnessBeforeCheck.computeIfAbsent(player.getUniqueId(), ignored -> captureBlindness(player));
         try {
             player.sendPotionEffectChange(player, checkBlindness());
+            blindnessPlayers.add(player.getUniqueId());
         } catch (RuntimeException | LinkageError exception) {
             disableBlindness(exception);
         }
@@ -245,13 +274,18 @@ public final class CheckUiService {
 
     private void ensureServerBlindness(Player player) {
         try {
-            blindnessBeforeCheck.computeIfAbsent(player.getUniqueId(), ignored -> captureBlindness(player));
+            UUID id = player.getUniqueId();
             PotionEffect current = player.getPotionEffect(PotionEffectType.BLINDNESS);
-            if (current != null && (current.isInfinite() || current.getDuration() > CHECK_BLINDNESS_REFRESH_THRESHOLD_TICKS)) {
-                return;
+            if (current != null) {
+                if (!blindnessPlayers.contains(id) || !matchesCheckBlindness(current)) {
+                    blindnessPlayers.remove(id);
+                    return;
+                }
+                if (current.getDuration() > CHECK_BLINDNESS_REFRESH_THRESHOLD_TICKS) return;
             }
-            boolean applied = player.addPotionEffect(checkBlindness());
-            if (!applied && !blindnessApplicationFailureLogged) {
+            if (player.addPotionEffect(checkBlindness())) {
+                blindnessPlayers.add(id);
+            } else if (!blindnessApplicationFailureLogged) {
                 blindnessApplicationFailureLogged = true;
                 logger.warning("CloverCheck could not apply Blindness through the server PotionEffect API.");
             }
@@ -260,24 +294,10 @@ public final class CheckUiService {
         }
     }
 
-    private BlindnessSnapshot captureBlindness(Player player) {
-        Instant capturedAt = Instant.now();
-        try {
-            return new BlindnessSnapshot(
-                    player.getPotionEffect(PotionEffectType.BLINDNESS),
-                    capturedAt,
-                    true
-            );
-        } catch (RuntimeException exception) {
-            if (!blindnessSnapshotFailureLogged) {
-                blindnessSnapshotFailureLogged = true;
-                logger.warning(
-                        "Could not read the player's existing Blindness effect; CloverCheck will continue without exact Blindness restoration ("
-                                + exception.getClass().getSimpleName() + ": " + safeMessage(exception) + ")"
-                );
-            }
-            return new BlindnessSnapshot(null, capturedAt, false);
-        }
+    static boolean matchesCheckBlindness(PotionEffect effect) {
+        return effect != null && !effect.isInfinite() && effect.getDuration() > 0
+                && effect.getDuration() <= CHECK_BLINDNESS_DURATION_TICKS && effect.getAmplifier() == 0
+                && !effect.isAmbient() && !effect.hasParticles() && !effect.hasIcon();
     }
 
     private PotionEffect checkBlindness() {
@@ -292,69 +312,28 @@ public final class CheckUiService {
     }
 
     private void restoreBlindness(Player player) {
-        BlindnessSnapshot snapshot = blindnessBeforeCheck.remove(player.getUniqueId());
-        if (snapshot == null || !blindnessSupported) {
-            return;
-        }
-        if (cardboardRuntime) {
-            restoreCardboardBlindness(player, snapshot);
-            return;
-        }
-        restoreServerBlindness(player, snapshot);
-    }
-
-    private void restoreCardboardBlindness(Player player, BlindnessSnapshot snapshot) {
+        if (!blindnessPlayers.remove(player.getUniqueId())) return;
         try {
-            player.sendPotionEffectChangeRemove(player, PotionEffectType.BLINDNESS);
-            if (!snapshot.capturedSuccessfully() || snapshot.effect() == null) {
-                return;
+            if (cardboardRuntime) {
+                player.sendPotionEffectChangeRemove(player, PotionEffectType.BLINDNESS);
+                PotionEffect current = player.getPotionEffect(PotionEffectType.BLINDNESS);
+                if (current != null) player.sendPotionEffectChange(player, current);
+            } else if (matchesCheckBlindness(player.getPotionEffect(PotionEffectType.BLINDNESS))) {
+                player.removePotionEffect(PotionEffectType.BLINDNESS);
             }
-            int remaining = remainingDuration(snapshot.effect(), snapshot.capturedAt(), Instant.now());
-            if (remaining == 0) {
-                return;
-            }
-            player.sendPotionEffectChange(player, copyWithDuration(snapshot.effect(), remaining));
         } catch (RuntimeException | LinkageError exception) {
             disableBlindness(exception);
         }
     }
 
-    private void restoreServerBlindness(Player player, BlindnessSnapshot snapshot) {
-        try {
-            player.removePotionEffect(PotionEffectType.BLINDNESS);
-            if (!snapshot.capturedSuccessfully() || snapshot.effect() == null) {
-                return;
-            }
-            int remaining = remainingDuration(snapshot.effect(), snapshot.capturedAt(), Instant.now());
-            if (remaining == 0) {
-                return;
-            }
-            player.addPotionEffect(copyWithDuration(snapshot.effect(), remaining));
-        } catch (RuntimeException exception) {
-            disableBlindness(exception);
-        }
-    }
-
-    private PotionEffect copyWithDuration(PotionEffect effect, int duration) {
-        return new PotionEffect(
-                PotionEffectType.BLINDNESS,
-                duration,
-                effect.getAmplifier(),
-                effect.isAmbient(),
-                effect.hasParticles(),
-                effect.hasIcon()
-        );
-    }
-
     private void disableBossBar(RuntimeException exception) {
         bossBarSupported = false;
-        bossBars.clear();
         if (bossBarFailureLogged) {
             return;
         }
         bossBarFailureLogged = true;
         logger.warning(
-                "Adventure BossBar is unavailable on this server runtime; CloverCheck will continue without BossBar ("
+                "BossBar is unavailable on this server runtime; CloverCheck will continue without BossBar ("
                         + exception.getClass().getSimpleName() + ": " + safeMessage(exception) + ")"
         );
     }
@@ -410,18 +389,6 @@ public final class CheckUiService {
         }
     }
 
-    private static int remainingDuration(PotionEffect effect, Instant capturedAt, Instant now) {
-        if (effect.isInfinite()) {
-            return PotionEffect.INFINITE_DURATION;
-        }
-        long elapsedTicks = Math.max(0L, Duration.between(capturedAt, now).toMillis() / 50L);
-        long remaining = effect.getDuration() - elapsedTicks;
-        if (remaining <= 0L) {
-            return 0;
-        }
-        return (int) Math.min(Integer.MAX_VALUE, remaining);
-    }
-
     private static Duration ticks(int ticks) {
         return Duration.ofMillis(ticks * 50L);
     }
@@ -436,8 +403,5 @@ public final class CheckUiService {
             return "no message";
         }
         return message.replace('\r', ' ').replace('\n', ' ');
-    }
-
-    private record BlindnessSnapshot(PotionEffect effect, Instant capturedAt, boolean capturedSuccessfully) {
     }
 }

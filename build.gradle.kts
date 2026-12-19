@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "com.slyph"
-version = "1.2.0"
+version = "1.3.0"
 
 val pluginVersion = version.toString()
 val paperVersion = providers.gradleProperty("paperVersion").getOrElse("26.2.build.135-stable")

@@ -8,7 +8,7 @@ mkdir smoke
 mkdir -p smoke/plugins/CloverCheck
 cp dist/CloverCheck-*.jar smoke/plugins/
 fetch=(curl -fsSL --retry 4 --connect-timeout 20 --max-time 180
-  -A "CloverCheck-CI/1.2.0 (https://github.com/slyphmp4/CloverCheck)")
+  -A "CloverCheck-CI/1.3.0 (https://github.com/slyphmp4/CloverCheck)")
 
 case "$platform" in
   paper)

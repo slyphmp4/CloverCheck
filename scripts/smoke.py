@@ -8,7 +8,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from check_clients import exercise
+from check_clients import PROTOCOLS, exercise
 
 FAILURE = re.compile(
     r"Error occurred while (?:enabling|disabling|loading) CloverCheck|Could not load.*CloverCheck|"
@@ -64,12 +64,12 @@ async def boot(root, version, jar, restart=False):
         await command("check reload", "успешно перезагружен")
         if not restored:
             await command("check list", "проверок сейчас нет")
-        elif version != "26.4":
+        elif version not in PROTOCOLS:
             await command("check status Fixture", "restore_probe")
             await command("check clean Fixture", "CLEAN")
             await command("check history Fixture", "CLEAN")
-        if version == "26.4":
-            await asyncio.wait_for(exercise(restart), timeout=80)
+        if version in PROTOCOLS:
+            await asyncio.wait_for(exercise(version, restart, plugin_version == "1.1.1"), timeout=80)
             if restart:
                 await expect("CC_CONFIRMED_CloverTwo")
                 await command("check history CloverTwo", "CONFESSED")
@@ -105,7 +105,7 @@ def verify(db, version, restart):
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         rows = conn.execute("SELECT id, reason, state, result FROM checks ORDER BY started_at").fetchall()
-        if version == "26.4":
+        if version in PROTOCOLS:
             expected = ("COMPLETED", "CONFESSED") if restart else ("DISCONNECTED", None)
             assert [row[1:] for row in rows] == [("first", "COMPLETED", "CLEAN"), ("second", *expected)], rows
             count = conn.execute("SELECT count(*) FROM audit_events WHERE event_type='COMMAND_EXECUTION'").fetchone()[0]
@@ -134,7 +134,7 @@ async def main():
         staged.rename(dist)
     else:
         await boot(root, version, dist)
-    if version != "26.4":
+    if version not in PROTOCOLS:
         seed_offline_session(plugin / "checks.db")
     ids = verify(plugin / "checks.db", version, False)
     await boot(root, version, dist, restart=True)

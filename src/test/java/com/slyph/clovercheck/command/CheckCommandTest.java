@@ -11,6 +11,8 @@ import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Player;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.UUID;
@@ -37,6 +39,23 @@ class CheckCommandTest {
 
     private List<String> tab(String... args) {
         return executor.onTabComplete(player, command, "check", args);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clean", "cheats", "refuse", "cancel", "status", "list", "start", "history", "info", "tp", "reload", "confess"})
+    void missingPermissionRejectsSubcommandsAndTargetHints(String subcommand) {
+        assertTrue(tab(subcommand, "").isEmpty());
+        executor.onCommand(player, command, "check", new String[]{subcommand, "Other"});
+        verify(messages).send(player, "no-permission");
+        verifyNoInteractions(checks);
+    }
+
+    @Test
+    void checkedStaffCannotCompleteTheirOwnSession() {
+        when(player.hasPermission("clovercheck.finish")).thenReturn(true);
+        executor.onCommand(player, command, "check", new String[]{"clean", "sTaff"});
+        verify(messages).send(player, "cannot-check-yourself");
+        verifyNoInteractions(checks);
     }
 
     @Test
@@ -88,10 +107,17 @@ class CheckCommandTest {
             assertEquals(List.of("Alex"), tab("start", ""));
             assertEquals(List.of("Alex"), tab("history", ""));
             assertTrue(tab("tp", "").isEmpty());
+            when(checks.awaitingSave(visible.getUniqueId())).thenReturn(true);
+            assertTrue(tab("start", "").isEmpty());
+            when(checks.awaitingSave(visible.getUniqueId())).thenReturn(false);
             when(visible.hasPermission("clovercheck.bypass")).thenReturn(true);
             assertTrue(tab("start", "").isEmpty());
             when(player.hasPermission("clovercheck.override-bypass")).thenReturn(true);
             assertEquals(List.of("Alex"), tab("start", ""));
+            when(checks.isChecked(visible.getUniqueId())).thenReturn(true);
+            when(checks.isChecked(hidden.getUniqueId())).thenReturn(true);
+            when(settings.teleport()).thenReturn(new PluginSettings.TeleportSettings(true));
+            assertEquals(List.of("Alex"), tab("tp", ""));
         }
     }
 

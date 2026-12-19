@@ -69,11 +69,14 @@ async def boot(root, version, jar, restart=False):
             await command("check clean Fixture", "CLEAN")
             await command("check history Fixture", "CLEAN")
         if version in PROTOCOLS:
-            await asyncio.wait_for(exercise(version, restart, plugin_version == "1.1.1"), timeout=80)
+            config = root / "plugins/CloverCheck/config.yml"
+            await asyncio.wait_for(exercise(version, restart, plugin_version == "1.1.1", config), timeout=95)
             if restart:
                 await expect("CC_CONFIRMED_CloverTwo")
+                await expect("CC_LEFT_CloverTwo")
                 await command("check history CloverTwo", "CONFESSED")
-                assert sum("CC_CONFIRMED_CloverTwo" in line for line in seen) == 1
+                for marker in ("CC_CONFIRMED_CloverTwo", "CC_LEFT_CloverTwo"):
+                    assert sum(marker in line for line in seen) == 1
             else:
                 await expect("event=PLAYER_QUIT")
         server.stdin.write(b"stop\n")
@@ -107,9 +110,12 @@ def verify(db, version, restart):
         rows = conn.execute("SELECT id, reason, state, result FROM checks ORDER BY started_at").fetchall()
         if version in PROTOCOLS:
             expected = ("COMPLETED", "CONFESSED") if restart else ("DISCONNECTED", None)
-            assert [row[1:] for row in rows] == [("first", "COMPLETED", "CLEAN"), ("second", *expected)], rows
+            results = [("first", "COMPLETED", "CLEAN"), ("second", *expected)]
+            if restart:
+                results.extend([("expiry", "COMPLETED", "TIMEOUT"), ("departure", "COMPLETED", "LEFT")])
+            assert [row[1:] for row in rows] == results, rows
             count = conn.execute("SELECT count(*) FROM audit_events WHERE event_type='COMMAND_EXECUTION'").fetchone()[0]
-            assert count == int(restart), count
+            assert count == (2 if restart else 0), count
         else:
             state = ("COMPLETED", "CLEAN") if restart else ("DISCONNECTED", None)
             assert [row[1:] for row in rows] == [("restore_probe", *state)], rows
@@ -137,8 +143,9 @@ async def main():
     if version not in PROTOCOLS:
         seed_offline_session(plugin / "checks.db")
     ids = verify(plugin / "checks.db", version, False)
+    assert all(file.read_bytes() == original for file, original in settings.items())
     await boot(root, version, dist, restart=True)
-    assert ids == verify(plugin / "checks.db", version, True)
+    assert ids == verify(plugin / "checks.db", version, True)[:len(ids)]
     assert all(file.read_bytes() == original for file, original in settings.items())
     print("PASS settings, history, session IDs, SQLite integrity and audit")
 

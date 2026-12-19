@@ -88,6 +88,6 @@ A check that has reached its deadline uses the timeout policy, including when a 
 
 The Gradle 9.9.4 wrapper builds `build/libs/CloverCheck-1.3.0.jar`. The server supplies Paper/Bukkit, Adventure and SQLite JDBC. JUnit, Mockito and the explicit SQLite test driver are test dependencies only.
 
-[Build](.github/workflows/build.yml) compiles and tests all three Paper APIs. Every server job downloads the same 26.2 artifact and verifies its checksum. Disposable servers test two boots, commands, session recovery and database integrity. Local clients on 26.3 and 26.4 also exercise the countdown, restricted commands, isolated chat, confirmation and a harmless action marker. A separate Paper 26.4 job upgrades the published 1.1.1 JAR in place.
+[Build](.github/workflows/build.yml) compiles and tests all three Paper APIs. Every server job downloads the same 26.2 artifact and verifies its checksum. Disposable servers test two boots, commands, session recovery and database integrity. Local clients on 26.3 and 26.4 also exercise the countdown, restricted commands, isolated chat, two-step confirmation, timeouts and departures. Harmless action markers replace the punishment commands on the test servers. A separate Paper 26.4 job upgrades the published 1.1.1 JAR in place.
 
 Only a successful push build of the current `main` commit is eligible for [automatic release](.github/workflows/release.yml).

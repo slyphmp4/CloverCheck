@@ -150,7 +150,7 @@ class Client:
         print("PASS private chat", self.name, recipient.name)
 
 
-async def exercise(version, restart, upgrade):
+async def exercise(version, restart, upgrade, config):
     mod, target, observer = [Client("Clover" + suffix, version) for suffix in ("One", "Two", "Three")]
     async with asyncio.TaskGroup() as group:
         clients = [group.create_task(c.run()) for c in (mod, target, observer)]
@@ -172,6 +172,7 @@ async def exercise(version, restart, upgrade):
             await target.check_countdown()
             await target.private_chat(mod, observer, "cc_private_target")
             await mod.private_chat(target, observer, "cc_private_staff")
+            await target.command("check confess confirm extra", "Используйте")
             await target.command("check confess", "Для подтверждения")
             await target.command("check confess confirm", "признание подтверждено")
             await target.command("check confess confirm", "не находитесь")
@@ -179,5 +180,29 @@ async def exercise(version, restart, upgrade):
         await asyncio.sleep(0.8)
         if restart:
             assert not target.bars, "BossBar still present after confession"
+            await exercise_policies(mod, target, clients[1], config)
         for task in clients:
             task.cancel()
+
+
+async def exercise_policies(mod, target, target_task, config):
+    original = config.read_bytes()
+    settings = original.decode().replace('policy: "NOTIFY_ONLY"', 'policy: "EXECUTE_COMMANDS"')
+    settings = settings.replace("tempban %player% 7d Уход с проверки", "say CC_LEFT_%player%")
+    settings = settings.replace("duration-seconds: 900", "duration-seconds: 3")
+    assert "CC_LEFT_" in settings and "duration-seconds: 3" in settings and "tempban " not in settings
+    try:
+        config.write_bytes(settings.encode())
+        await mod.command("check reload", "успешно перезагружен")
+        await mod.command("check CloverTwo expiry", "вызван на проверку")
+        await target.expect(0, "Время на прохождение проверки закончилось")
+        await mod.command("check history CloverTwo", "TIMEOUT")
+        await mod.command("check CloverTwo departure", "вызван на проверку")
+        before = len(mod.messages)
+        target_task.cancel()
+        await mod.expect(before, "LEFT")
+        await mod.command("check history CloverTwo", "LEFT")
+        assert config.read_bytes() == settings.encode()
+        print("PASS timeout and departure policies")
+    finally:
+        config.write_bytes(original)
